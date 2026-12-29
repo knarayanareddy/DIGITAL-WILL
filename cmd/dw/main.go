@@ -56,7 +56,10 @@ var willCreateCmd = &cobra.Command{
 	Use:   "create",
 	Short: "Create a new will",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		cfg, _ := config.Load("")
+		cfg, err := config.Load("")
+		if err != nil {
+			return err
+		}
 		db, err := storage.Open(cfg.Storage.DBPath)
 		if err != nil {
 			return err
@@ -100,12 +103,16 @@ var willCreateCmd = &cobra.Command{
 		memguard.WipeBytes(passBytes)
 
 		// Check for crypto meta
+		var meta crypto.CryptoMeta
 		var metaID string
-		err = db.QueryRow("SELECT id FROM crypto_meta LIMIT 1").Scan(&metaID)
+		err = db.QueryRow("SELECT id, kek_id, dek_ciphertext, dek_nonce, pbkdf2_salt, pbkdf2_iters, created_at FROM crypto_meta LIMIT 1").
+			Scan(&meta.ID, &meta.KEKID, &meta.DEKCiphertext, &meta.DEKNonce, &meta.PBKDF2Salt, &meta.PBKDF2Iters, &meta.CreatedAt)
 		if err == sql.ErrNoRows {
 			// Create new meta
 			salt := make([]byte, 16)
-			rand.Read(salt)
+			if _, err := rand.Read(salt); err != nil {
+				return err
+			}
 			iters := crypto.CalibratePBKDF2(passphrase, salt, cfg.Security.PBKDF2TargetMs, cfg.Security.PBKDF2MinIters)
 
 			kekBytes := pbkdf2.Key([]byte(passphrase), salt, iters, 32, sha256.New)
@@ -113,40 +120,49 @@ var willCreateCmd = &cobra.Command{
 
 			// Create DEK
 			dekPlain := make([]byte, 32)
-			rand.Read(dekPlain)
+			if _, err := rand.Read(dekPlain); err != nil {
+				return err
+			}
 			defer memguard.WipeBytes(dekPlain)
 
 			// Encrypt DEK
-			block, _ := aes.NewCipher(kekBytes)
-			gcm, _ := cipher.NewGCM(block)
+			block, err := aes.NewCipher(kekBytes)
+			if err != nil {
+				return err
+			}
+			gcm, err := cipher.NewGCM(block)
+			if err != nil {
+				return err
+			}
 			nonce := make([]byte, gcm.NonceSize())
-			rand.Read(nonce)
+			if _, err := rand.Read(nonce); err != nil {
+				return err
+			}
 			dekCipher := gcm.Seal(nil, nonce, dekPlain, nil)
 
 			metaID = uuid.New().String()
 			now := time.Now().Unix()
-			db.Exec(`INSERT INTO crypto_meta (id, kek_id, dek_ciphertext, dek_nonce, pbkdf2_salt, pbkdf2_iters, created_at) 
-				VALUES (?, ?, ?, ?, ?, ?, ?)`, metaID, "kek1", dekCipher, nonce, salt, iters, now)
-
-			eng.Initialize(passphrase, &crypto.CryptoMeta{
-				ID: metaID, KEKID: "kek1", PBKDF2Salt: salt, PBKDF2Iters: iters,
-				DEKCiphertext: dekCipher, DEKNonce: nonce, CreatedAt: now,
-			})
-		} else {
-			// Load existing
-			var meta crypto.CryptoMeta
-			db.QueryRow("SELECT id, kek_id, dek_ciphertext, dek_nonce, pbkdf2_salt, pbkdf2_iters, created_at FROM crypto_meta WHERE id = ?", metaID).
-				Scan(&meta.ID, &meta.KEKID, &meta.DEKCiphertext, &meta.DEKNonce, &meta.PBKDF2Salt, &meta.PBKDF2Iters, &meta.CreatedAt)
-			if err := eng.Initialize(passphrase, &meta); err != nil {
+			if _, err := db.Exec(`INSERT INTO crypto_meta (id, kek_id, dek_ciphertext, dek_nonce, pbkdf2_salt, pbkdf2_iters, created_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?)`, metaID, "kek1", dekCipher, nonce, salt, iters, now); err != nil {
 				return err
 			}
+
+			meta = crypto.CryptoMeta{
+				ID: metaID, KEKID: "kek1", PBKDF2Salt: salt, PBKDF2Iters: iters,
+				DEKCiphertext: dekCipher, DEKNonce: nonce, CreatedAt: now,
+			}
+		} else if err != nil {
+			return err
 		}
+		if err := eng.Initialize(passphrase, &meta); err != nil {
+			return err
+		}
+		metaID = meta.ID
 
 		dek, err := eng.DecryptDEK(&meta)
 		if err != nil {
 			return err
 		}
-		defer dek.Destroy()
 
 		w, err := willSvc.Create(name, intervalSec, content, metaID, dek)
 		if err != nil {
@@ -172,11 +188,20 @@ var willListCmd = &cobra.Command{
 	Use:   "list",
 	Short: "List wills",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		cfg, _ := config.Load("")
-		db, _ := storage.Open(cfg.Storage.DBPath)
+		cfg, err := config.Load("")
+		if err != nil {
+			return err
+		}
+		db, err := storage.Open(cfg.Storage.DBPath)
+		if err != nil {
+			return err
+		}
 		defer db.Close()
 		willSvc := will.New(db.DB, crypto.NewEngine(), audit.New(db.DB))
-		wills, _ := willSvc.List()
+		wills, err := willSvc.List()
+		if err != nil {
+			return err
+		}
 		for _, w := range wills {
 			fmt.Printf("%s\t%s\t%s\n", w.ID, w.Name, w.Status)
 		}
@@ -264,14 +289,21 @@ var daemonStatusCmd = &cobra.Command{
 	Use:   "status",
 	Short: "Check daemon status",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		cfg, _ := config.Load("")
+		cfg, err := config.Load("")
+		if err != nil {
+			return err
+		}
 		url := fmt.Sprintf("http://%s:%d/api/v1/health", cfg.Server.BindAddr, cfg.Server.Port)
-		resp, err := http.Get(url)
+		client := &http.Client{Timeout: 5 * time.Second}
+		resp, err := client.Get(url)
 		if err != nil {
 			return err
 		}
 		defer resp.Body.Close()
-		body, _ := io.ReadAll(resp.Body)
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		if err != nil {
+			return err
+		}
 		fmt.Println(string(body))
 		return nil
 	},

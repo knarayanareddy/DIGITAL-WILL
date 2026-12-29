@@ -54,10 +54,10 @@ Any modification to `actor`, `will_id`, or `event_type` will break the chain.
 ## Runtime Protections
 
 ### API Security
-- **Loopback Only**: Rejects all non-127.0.0.1 connections
-- **Token Auth**: SHA-256 hashed tokens stored in database
-- **Constant-Time Comparison**: `subtle.ConstantTimeCompare`
-- **Rate Limiting**: 60 requests/minute per token
+- **Loopback Only**: Bind address must be loopback and the middleware rejects non-loopback clients
+- **Token Auth**: SHA-256 hashed tokens stored in database and looked up by hash
+- **Rate Limiting**: 60 requests/minute per verified token; slow unlock limiter and bounded limiter map
+- **Input Limits**: JSON request bodies capped at 1 MiB; audit and token endpoints validate errors
 - **Security Headers**: CSP, X-Frame-Options, Referrer-Policy
 
 ### Scheduler Hardening
@@ -97,4 +97,4 @@ Please report vulnerabilities privately by opening an issue with the `security` 
 
 ---
 
-**Current Security Posture**: Strong. All known classes of runtime decryption and tampering attacks have been mitigated in the final implementation.
+**Current Security Posture**: Improved but not complete. See KNOWN_GAPS.md. In particular: no per-will DEK rotation UI/CLI yet, no full multi-user auth model (single owner + API tokens), webhook/script actions are powerful capabilities granted to the owner, and host compromise while unlocked exposes secrets in memory.

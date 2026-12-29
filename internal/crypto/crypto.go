@@ -17,10 +17,10 @@ import (
 )
 
 var (
-	ErrNotInitialized  = errors.New("crypto engine not initialized")
+	ErrNotInitialized     = errors.New("crypto engine not initialized")
 	ErrAlreadyInitialized = errors.New("crypto engine already initialized")
-	ErrDecryptFailed   = errors.New("decryption failed")
-	ErrInvalidKey      = errors.New("invalid key material")
+	ErrDecryptFailed      = errors.New("decryption failed")
+	ErrInvalidKey         = errors.New("invalid key material")
 )
 
 type Engine struct {
@@ -55,7 +55,7 @@ func (e *Engine) Initialize(passphrase string, meta *CryptoMeta) error {
 	if passphrase == "" {
 		return errors.New("passphrase cannot be empty")
 	}
-	if len(meta.PBKDF2Salt) == 0 || meta.PBKDF2Iters < 600000 {
+	if len(meta.PBKDF2Salt) < 16 || meta.PBKDF2Iters < 600000 || meta.PBKDF2Iters > 10_000_000 {
 		return errors.New("invalid crypto meta for initialization")
 	}
 
@@ -63,10 +63,27 @@ func (e *Engine) Initialize(passphrase string, meta *CryptoMeta) error {
 	kekBytes := pbkdf2.Key([]byte(passphrase), meta.PBKDF2Salt, meta.PBKDF2Iters, 32, sha256.New)
 	defer memguard.WipeBytes(kekBytes)
 
-	enclave := memguard.NewEnclave(kekBytes)
-	memguard.WipeBytes(kekBytes)
+	// Verify the passphrase and DEK before marking the engine initialized.
+	// Without this check a wrong passphrase leaves the engine permanently
+	// initialized with the wrong KEK.
+	block, err := aes.NewCipher(kekBytes)
+	if err != nil {
+		return err
+	}
+	aesgcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return err
+	}
+	if len(meta.DEKNonce) != aesgcm.NonceSize() || len(meta.DEKCiphertext) == 0 {
+		return ErrInvalidKey
+	}
+	dekPlain, err := aesgcm.Open(nil, meta.DEKNonce, meta.DEKCiphertext, nil)
+	if err != nil {
+		return ErrDecryptFailed
+	}
+	memguard.WipeBytes(dekPlain)
 
-	e.kek = enclave
+	e.kek = memguard.NewEnclave(kekBytes)
 	e.kekID = meta.KEKID
 	e.initialized = true
 	return nil
@@ -185,9 +202,8 @@ func (e *Engine) HashToken(raw string) string {
 func (e *Engine) Shutdown() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.kek != nil {
-		e.kek.Destroy()
-	}
+	e.kek = nil
+	e.kekID = ""
 	e.initialized = false
 	memguard.Purge()
 }

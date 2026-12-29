@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
+	"crypto/sha256"
 	"github.com/awnumar/memguard"
 	"golang.org/x/crypto/pbkdf2"
-	"crypto/sha256"
 )
 
 func TestEncryptDecryptRoundtrip(t *testing.T) {
@@ -59,7 +59,6 @@ func TestEncryptDecryptRoundtrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DecryptDEK failed: %v", err)
 	}
-	defer dekEnclave.Destroy()
 
 	// Encrypt some data
 	plaintext := []byte("secret will content here")
@@ -98,11 +97,25 @@ func TestEncryptDecryptRoundtrip(t *testing.T) {
 }
 
 func TestDecryptWithWrongKey(t *testing.T) {
-	// This test is more of a placeholder since full roundtrip requires setup.
-	// In real usage Decrypt returns ErrDecryptFailed on bad key/nonce
 	e := NewEngine()
+	pass := "correct-passphrase"
+	salt := make([]byte, 16)
+	copy(salt, "testsalt12345678")
+	kekBytes := pbkdf2.Key([]byte(pass), salt, 600000, 32, sha256.New)
+	defer memguard.WipeBytes(kekBytes)
+	block, _ := aes.NewCipher(kekBytes)
+	aesgcm, _ := cipher.NewGCM(block)
+	nonce := make([]byte, aesgcm.NonceSize())
+	copy(nonce, "123456789012")
+	meta := &CryptoMeta{
+		ID: "m1", KEKID: "k1", PBKDF2Salt: salt, PBKDF2Iters: 600000,
+		DEKNonce: nonce, DEKCiphertext: aesgcm.Seal(nil, nonce, make([]byte, 32), nil),
+	}
+	if err := e.Initialize("wrong-passphrase", meta); err != ErrDecryptFailed {
+		t.Fatalf("expected ErrDecryptFailed, got %v", err)
+	}
 	if e.IsInitialized() {
-		t.Error("should not be initialized")
+		t.Error("engine must stay uninitialized after a wrong passphrase")
 	}
 }
 
@@ -142,7 +155,17 @@ func TestConcurrentInitialize(t *testing.T) {
 	e := NewEngine()
 	pass := "concurrent-test"
 	salt := make([]byte, 16)
-	meta := &CryptoMeta{PBKDF2Salt: salt, PBKDF2Iters: 600000, KEKID: "k1"}
+	copy(salt, "testsalt12345678")
+	kekBytes := pbkdf2.Key([]byte(pass), salt, 600000, 32, sha256.New)
+	defer memguard.WipeBytes(kekBytes)
+	block, _ := aes.NewCipher(kekBytes)
+	aesgcm, _ := cipher.NewGCM(block)
+	nonce := make([]byte, aesgcm.NonceSize())
+	copy(nonce, "123456789012")
+	meta := &CryptoMeta{
+		ID: "m1", PBKDF2Salt: salt, PBKDF2Iters: 600000, KEKID: "k1",
+		DEKNonce: nonce, DEKCiphertext: aesgcm.Seal(nil, nonce, make([]byte, 32), nil),
+	}
 
 	var wg sync.WaitGroup
 	errCh := make(chan error, 10)

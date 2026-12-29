@@ -57,6 +57,11 @@ func Open(path string) (*DB, error) {
 		return nil, fmt.Errorf("failed to set busy_timeout: %w", err)
 	}
 
+	if err := os.Chmod(path, 0600); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("failed to set database permissions: %w", err)
+	}
+
 	if err := Migrate(db); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migration failed: %w", err)

@@ -4,7 +4,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"time"
 
 	"github.com/awnumar/memguard"
@@ -35,16 +34,18 @@ type Config struct {
 	TLS      string `json:"tls,omitempty"` // none, starttls, tls
 
 	// Webhook
-	URL        string `json:"url,omitempty"`
-	Method     string `json:"method,omitempty"`
-	Headers    map[string]string `json:"headers,omitempty"`
-	TLSVerify  bool   `json:"tls_verify,omitempty"`
+	URL     string            `json:"url,omitempty"`
+	Method  string            `json:"method,omitempty"`
+	Headers map[string]string `json:"headers,omitempty"`
+	// TLSVerify defaults to true when omitted. A pointer distinguishes
+	// "not set" from an explicit false.
+	TLSVerify *bool `json:"tls_verify,omitempty"`
 
 	// Script
-	Command     string            `json:"command,omitempty"`
-	Args        []string          `json:"args,omitempty"`
-	TimeoutSec  int               `json:"timeout_sec,omitempty"`
-	Env         map[string]string `json:"env,omitempty"`
+	Command    string            `json:"command,omitempty"`
+	Args       []string          `json:"args,omitempty"`
+	TimeoutSec int               `json:"timeout_sec,omitempty"`
+	Env        map[string]string `json:"env,omitempty"`
 
 	// Signal
 	Phone string `json:"phone,omitempty"`
@@ -176,7 +177,7 @@ func (s *Service) CreateExecution(actionID, willID, triggerEventID string) (*Exe
 		ActionID:       actionID,
 		WillID:         willID,
 		TriggerEventID: triggerEventID,
-		Attempt:        1,
+		Attempt:        0,
 		Status:         "QUEUED",
 		CreatedAt:      now,
 	}
@@ -208,23 +209,23 @@ func (s *Service) FailExecution(id, errMsg string, attempt, maxRetries int) erro
 		_, err := s.db.Exec(`
 			UPDATE action_executions
 			SET status = 'EXHAUSTED', error_message = ?, attempt = ?, completed_at = ?
-			WHERE id = ?
+			WHERE id = ? AND status = 'IN_PROGRESS'
 		`, errMsg, attempt, now, id)
 		return err
 	}
 
-	nextRetry := calculateRetryDelay(attempt)
+	nextRetry := CalculateRetryDelay(attempt)
 	_, err := s.db.Exec(`
 		UPDATE action_executions
 		SET status = 'FAILED', error_message = ?, attempt = ?, next_retry_at = ?
-		WHERE id = ?
+		WHERE id = ? AND status = 'IN_PROGRESS'
 	`, errMsg, attempt, nextRetry, id)
 	return err
 }
 
-func calculateRetryDelay(attempt int) int64 {
-	delays := []time.Duration{0, 5 * time.Minute, 30 * time.Minute}
-	if attempt < len(delays) {
+func CalculateRetryDelay(attempt int) int64 {
+	delays := []time.Duration{0, 0, 5 * time.Minute, 30 * time.Minute}
+	if attempt >= 0 && attempt < len(delays) {
 		return time.Now().Add(delays[attempt]).Unix()
 	}
 	return time.Now().Add(24 * time.Hour).Unix()
@@ -235,7 +236,7 @@ func (s *Service) MarkCompleted(id string) error {
 	_, err := s.db.Exec(`
 		UPDATE action_executions 
 		SET status = 'COMPLETED', completed_at = ?
-		WHERE id = ?
+		WHERE id = ? AND status = 'IN_PROGRESS'
 	`, now, id)
 	return err
 }

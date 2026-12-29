@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -128,26 +129,39 @@ func applyDefaults(cfg *Config) {
 	if cfg.Logging.Format == "" {
 		cfg.Logging.Format = "json"
 	}
-	// Feature defaults are false by default in struct, but explicit:
-	if !cfg.Features.KeyRotation {
-		cfg.Features.KeyRotation = true
-	}
-	if !cfg.Features.WebUI {
-		cfg.Features.WebUI = true
-	}
 }
 
 func validate(cfg *Config) error {
 	if cfg.Scheduler.IntervalSec < 10 || cfg.Scheduler.IntervalSec > 3600 {
 		return errors.New("scheduler.interval_sec must be between 10 and 3600")
 	}
+	if cfg.Scheduler.Workers < 1 || cfg.Scheduler.Workers > 64 {
+		return errors.New("scheduler.workers must be between 1 and 64")
+	}
 	if cfg.Server.Port < 1 || cfg.Server.Port > 65535 {
 		return errors.New("server.port must be between 1 and 65535")
+	}
+	if !isLoopbackBind(cfg.Server.BindAddr) {
+		return errors.New("server.bind_addr must be a loopback address (127.0.0.1 or ::1)")
+	}
+	if cfg.Security.PBKDF2MinIters < 600000 || cfg.Security.PBKDF2MinIters > 10_000_000 {
+		return errors.New("security.pbkdf2_min_iters must be between 600000 and 10000000")
+	}
+	if cfg.Security.PBKDF2TargetMs < 1 || cfg.Security.PBKDF2TargetMs > 60_000 {
+		return errors.New("security.pbkdf2_target_ms must be between 1 and 60000")
 	}
 	if cfg.User.Name == "" {
 		return errors.New("user.name is required")
 	}
 	return nil
+}
+
+func isLoopbackBind(addr string) bool {
+	if addr == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(addr)
+	return ip != nil && ip.IsLoopback()
 }
 
 func ExpandPath(p string) (string, error) {

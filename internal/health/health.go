@@ -30,8 +30,8 @@ type DBStatus struct {
 }
 
 type Service struct {
-	db   *sql.DB
-	sched *scheduler.Scheduler
+	db     *sql.DB
+	sched  *scheduler.Scheduler
 	crypto *crypto.Engine
 }
 

@@ -43,7 +43,13 @@ func TestStateMachineValidTransitions(t *testing.T) {
 	}
 
 	for _, tt := range tests {
-		err := svc.Transition("test-id", tt.from, tt.to)
+		id := tt.from + "-" + tt.to
+		now := time.Now().Unix()
+		if _, err := db.Exec(`INSERT INTO wills (id, name, status, check_in_interval_sec, max_retries, created_at, updated_at, crypto_meta_id)
+			VALUES (?, 'test', ?, 3600, 3, ?, ?, 'meta1')`, id, tt.from, now, now); err != nil {
+			t.Fatalf("insert will: %v", err)
+		}
+		err := svc.Transition(id, tt.from, tt.to)
 		if (err != nil) != tt.wantErr {
 			t.Errorf("Transition(%s->%s) error = %v, wantErr %v", tt.from, tt.to, err, tt.wantErr)
 		}
