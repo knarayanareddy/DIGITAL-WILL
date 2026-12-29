@@ -7,7 +7,7 @@ require (
 	github.com/awnumar/memguard v0.22.4
 	github.com/google/uuid v1.6.0
 	github.com/gorilla/mux v1.8.1
-	github.com/mattn/go-sqlite3 v1.14.22
+	github.com/mattn/go-sqlite3 v1.14.55
 	github.com/spf13/cobra v1.8.1
 	golang.org/x/crypto v0.23.0
 	golang.org/x/term v0.20.0
