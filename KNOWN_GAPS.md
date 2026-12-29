@@ -30,4 +30,20 @@ These commands are stubbed in `cmd/dw/main.go` for brevity in this build. Full i
 
 ## Backup encryption in `CreateBackup`
 
-The backup encryption path writes to `.enc` but the restore path expects the original filename. Minor path handling edge case documented for future polish.
+Fixed: encrypted backups keep the manifest next to the original backup path, and `RestoreBackup` accepts either the original path or the `.enc` path. All file/crypto errors are now checked.
+
+## CLI backup/create/restore and action add
+
+`dw backup create`, `dw backup restore`, and `dw action add` are still stubs that print a message. The library functions (`storage.CreateBackup`, `storage.RestoreBackup`, and the API) are implemented.
+
+## API stubs
+
+`PUT/DELETE /api/v1/wills/{id}/actions/{aid}` return `not_implemented_yet`. `GET /api/v1/audit/{id}` returns a placeholder response. `POST /api/v1/checkin` now checks in all active wills.
+
+## SIGHUP config reload
+
+Sending SIGHUP logs a notice; it does not reload configuration. Restart the daemon to apply config changes.
+
+## Test coverage
+
+Tests cover crypto round-trip/wrong passphrase, config validation, will state transitions/check-in, and scheduler CAS/retry/overdue logic. API, notification delivery, backup restore, and CLI flows still need integration tests.

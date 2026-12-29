@@ -15,6 +15,7 @@ import (
 
 func setupSchedulerTest(t *testing.T) (*sql.DB, *will.Service, *action.Service) {
 	db, _ := sql.Open("sqlite3", ":memory:")
+	db.SetMaxOpenConns(1)
 	db.Exec(`CREATE TABLE wills (id TEXT PRIMARY KEY, name TEXT, status TEXT, check_in_interval_sec INTEGER, last_check_in INTEGER, next_check_in_deadline INTEGER, max_retries INTEGER, created_at INTEGER, updated_at INTEGER, encrypted_payload BLOB, crypto_meta_id TEXT)`)
 	db.Exec(`CREATE TABLE actions (id TEXT PRIMARY KEY, will_id TEXT, type TEXT, position INTEGER, config BLOB, crypto_meta_id TEXT, created_at INTEGER, updated_at INTEGER)`)
 	db.Exec(`CREATE TABLE action_executions (id TEXT PRIMARY KEY, action_id TEXT, will_id TEXT, trigger_event_id TEXT, attempt INTEGER, status TEXT, error_message TEXT, started_at INTEGER, completed_at INTEGER, next_retry_at INTEGER, created_at INTEGER)`)
@@ -30,7 +31,7 @@ func TestTransitionToPendingCAS(t *testing.T) {
 	db.Exec(`INSERT INTO wills (id, name, status, check_in_interval_sec, next_check_in_deadline, created_at, updated_at, crypto_meta_id) 
 		VALUES ('w1', 'test', 'ACTIVE', 60, ?, ?, ?, 'm1')`, now-10, now, now)
 
-	sched := New(db, willSvc, nil, crypto.NewEngine(), audit.New(db), notification.New("test", false), 60, 2)
+	_ = New(db, willSvc, nil, crypto.NewEngine(), audit.New(db), notification.New("test", false), 60, 2)
 
 	ok1, _ := willSvc.TransitionToPending("w1")
 	ok2, _ := willSvc.TransitionToPending("w1")
@@ -60,14 +61,17 @@ func TestOverdueDetection(t *testing.T) {
 	db.Exec(`INSERT INTO wills (id, name, status, check_in_interval_sec, next_check_in_deadline, created_at, updated_at, crypto_meta_id) 
 		VALUES ('w1', 'test', 'ACTIVE', 60, ?, ?, ?, 'm1')`, now-100, now, now)
 
-	overdue, _ := willSvc.GetOverdue()
+	overdue, err := willSvc.GetOverdue()
+	if err != nil {
+		t.Fatalf("GetOverdue failed: %v", err)
+	}
 	if len(overdue) != 1 {
 		t.Error("expected 1 overdue will")
 	}
 }
 
 func TestStaleExecutionReset(t *testing.T) {
-	db, _, actionSvc := setupSchedulerTest(t)
+	db, _, _ := setupSchedulerTest(t)
 	defer db.Close()
 
 	now := time.Now().Unix() - 700 // older than 10min

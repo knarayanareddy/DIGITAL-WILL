@@ -67,11 +67,12 @@ func main() {
 	apiServer := api.New(db, willSvc, actionSvc, auditSvc, healthSvc, cryptoEngine)
 
 	httpServer := &http.Server{
-		Addr:         fmt.Sprintf("%s:%d", cfg.Server.BindAddr, cfg.Server.Port),
-		Handler:      apiServer,
-		ReadTimeout:  10 * time.Second,
-		WriteTimeout: 30 * time.Second,
-		IdleTimeout:  60 * time.Second,
+		Addr:              fmt.Sprintf("%s:%d", cfg.Server.BindAddr, cfg.Server.Port),
+		Handler:           apiServer,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
 	auditSvc.Log(audit.EventDaemonStart, "daemon", nil, map[string]interface{}{"version": version})
@@ -93,7 +94,7 @@ func main() {
 
 	for sig := range sigCh {
 		if sig == syscall.SIGHUP {
-			slog.Info("SIGHUP received — reloading config")
+			slog.Info("SIGHUP received — config reload is not supported; restart the daemon to apply changes")
 			continue
 		}
 		break

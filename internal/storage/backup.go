@@ -5,7 +5,6 @@ import (
 	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
-	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -13,6 +12,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/knarayanareddy/DIGITAL-WILL/internal/audit"
@@ -20,53 +20,55 @@ import (
 )
 
 type Manifest struct {
-	Version      int    `json:"version"`
-	CreatedAt    int64  `json:"created_at"`
-	DBChecksum   string `json:"db_checksum"`
-	SchemaVersion int   `json:"schema_version"`
-	Encrypted    bool   `json:"encrypted"`
+	Version       int    `json:"version"`
+	CreatedAt     int64  `json:"created_at"`
+	DBChecksum    string `json:"db_checksum"`
+	SchemaVersion int    `json:"schema_version"`
+	Encrypted     bool   `json:"encrypted"`
 }
 
 func CreateBackup(db *DB, backupPath, passphrase string) error {
 	if backupPath == "" {
 		backupPath = filepath.Join(filepath.Dir(db.DBPath()), "backups", fmt.Sprintf("backup-%d.sqlite", time.Now().Unix()))
 	}
-	os.MkdirAll(filepath.Dir(backupPath), 0700)
+	backupPath = filepath.Clean(backupPath)
+	if err := os.MkdirAll(filepath.Dir(backupPath), 0700); err != nil {
+		return fmt.Errorf("failed to create backup directory: %w", err)
+	}
 
-	// Use atomic VACUUM INTO for consistent snapshot (recommended over manual copy)
-	vacuumErr := db.Exec(fmt.Sprintf("VACUUM INTO '%s'", backupPath))
+	// Use atomic VACUUM INTO for consistent snapshot (parameterized).
+	_, vacuumErr := db.Exec("VACUUM INTO ?", backupPath)
 	if vacuumErr != nil {
-		// Fallback to legacy method if VACUUM INTO fails (older SQLite or permissions)
-		db.Exec("PRAGMA wal_checkpoint(FULL)")
+		if _, err := db.Exec("PRAGMA wal_checkpoint(FULL)"); err != nil {
+			return fmt.Errorf("wal checkpoint failed: %w", err)
+		}
 		src, err := os.Open(db.DBPath())
 		if err != nil {
 			return err
 		}
 		defer src.Close()
 
-		dst, err := os.Create(backupPath)
+		dst, err := os.OpenFile(backupPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 		if err != nil {
 			return err
 		}
-		defer dst.Close()
-
 		if _, err := io.Copy(dst, src); err != nil {
+			dst.Close()
+			os.Remove(backupPath)
+			return err
+		}
+		if err := dst.Close(); err != nil {
+			os.Remove(backupPath)
 			return err
 		}
 	}
 
-	// Compute checksum of the backup file
-	backupFile, err := os.Open(backupPath)
+	backupData, err := os.ReadFile(backupPath)
 	if err != nil {
 		return err
 	}
-	defer backupFile.Close()
-
-	h := sha256.New()
-	if _, err := io.Copy(h, backupFile); err != nil {
-		return err
-	}
-	checksum := hex.EncodeToString(h.Sum(nil))
+	checksumBytes := sha256.Sum256(backupData)
+	checksum := hex.EncodeToString(checksumBytes[:])
 
 	manifest := Manifest{
 		Version:       1,
@@ -76,56 +78,93 @@ func CreateBackup(db *DB, backupPath, passphrase string) error {
 		Encrypted:     passphrase != "",
 	}
 
+	manifestBasePath := backupPath
+	outputPath := backupPath
 	if passphrase != "" {
 		salt := make([]byte, 32)
-		rand.Read(salt)
+		if _, err := rand.Read(salt); err != nil {
+			return err
+		}
 		key := pbkdf2.Key([]byte(passphrase), salt, 600000, 32, sha256.New)
-		defer func() { for i := range key { key[i] = 0 } }()
+		defer func() {
+			for i := range key {
+				key[i] = 0
+			}
+		}()
 
-		block, _ := aes.NewCipher(key)
-		gcm, _ := cipher.NewGCM(block)
+		block, err := aes.NewCipher(key)
+		if err != nil {
+			return err
+		}
+		gcm, err := cipher.NewGCM(block)
+		if err != nil {
+			return err
+		}
 		nonce := make([]byte, gcm.NonceSize())
-		rand.Read(nonce)
+		if _, err := rand.Read(nonce); err != nil {
+			return err
+		}
 
-		// Re-read the backup file to encrypt
-		backupData, _ := os.ReadFile(backupPath)
 		ct := gcm.Seal(nil, nonce, backupData, nil)
-
 		encPath := backupPath + ".enc"
-		os.WriteFile(encPath, append(append(salt, nonce...), ct...), 0600)
-		os.Remove(backupPath)
-		backupPath = encPath
+		encData := append(append(append([]byte{}, salt...), nonce...), ct...)
+		if err := os.WriteFile(encPath, encData, 0600); err != nil {
+			return err
+		}
+		if err := os.Remove(backupPath); err != nil {
+			return err
+		}
+		outputPath = encPath
 	}
 
-	// Write manifest
-	manifestPath := backupPath + ".manifest"
-	mb, _ := json.Marshal(manifest)
-	os.WriteFile(manifestPath, mb, 0600)
+	// Manifest stays next to the original backup path so restore works with
+	// either the original path or the encrypted path.
+	manifestPath := manifestBasePath + ".manifest"
+	mb, err := json.Marshal(manifest)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(manifestPath, mb, 0600); err != nil {
+		return err
+	}
 
-	// Audit
 	aud := audit.New(db.DB)
-	aud.Log(audit.EventBackupCreated, "cli", nil, map[string]interface{}{"path": backupPath, "checksum": checksum})
+	if err := aud.Log(audit.EventBackupCreated, "cli", nil, map[string]interface{}{"path": outputPath, "checksum": checksum}); err != nil {
+		return err
+	}
 
-	fmt.Printf("Backup created: %s (checksum: %s)\n", backupPath, checksum)
+	fmt.Printf("Backup created: %s (checksum: %s)\n", outputPath, checksum)
 	return nil
 }
 
 func RestoreBackup(db *DB, backupPath, passphrase string) error {
+	backupPath = filepath.Clean(backupPath)
 	manifestPath := backupPath + ".manifest"
+	if _, err := os.Stat(manifestPath); os.IsNotExist(err) && strings.HasSuffix(backupPath, ".enc") {
+		manifestPath = strings.TrimSuffix(backupPath, ".enc") + ".manifest"
+	}
 	if _, err := os.Stat(manifestPath); os.IsNotExist(err) {
 		return errors.New("manifest not found")
 	}
 
 	var manifest Manifest
-	mb, _ := os.ReadFile(manifestPath)
-	json.Unmarshal(mb, &manifest)
+	mb, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return fmt.Errorf("failed to read manifest: %w", err)
+	}
+	if err := json.Unmarshal(mb, &manifest); err != nil {
+		return fmt.Errorf("invalid manifest: %w", err)
+	}
 
 	var dbData []byte
 	if manifest.Encrypted {
 		if passphrase == "" {
 			return errors.New("passphrase required for encrypted backup")
 		}
-		encData, _ := os.ReadFile(backupPath)
+		encData, err := os.ReadFile(backupPath)
+		if err != nil {
+			return fmt.Errorf("failed to read encrypted backup: %w", err)
+		}
 		if len(encData) < 44 {
 			return errors.New("invalid encrypted backup")
 		}
@@ -134,32 +173,52 @@ func RestoreBackup(db *DB, backupPath, passphrase string) error {
 		ct := encData[44:]
 
 		key := pbkdf2.Key([]byte(passphrase), salt, 600000, 32, sha256.New)
-		defer func() { for i := range key { key[i] = 0 } }()
+		defer func() {
+			for i := range key {
+				key[i] = 0
+			}
+		}()
 
-		block, _ := aes.NewCipher(key)
-		gcm, _ := cipher.NewGCM(block)
+		block, err := aes.NewCipher(key)
+		if err != nil {
+			return err
+		}
+		gcm, err := cipher.NewGCM(block)
+		if err != nil {
+			return err
+		}
+		if len(nonce) != gcm.NonceSize() {
+			return errors.New("invalid encrypted backup nonce")
+		}
 		plain, err := gcm.Open(nil, nonce, ct, nil)
 		if err != nil {
 			return errors.New("decryption failed")
 		}
 		dbData = plain
 	} else {
-		dbData, _ = os.ReadFile(backupPath)
+		dbData, err = os.ReadFile(backupPath)
+		if err != nil {
+			return fmt.Errorf("failed to read backup: %w", err)
+		}
 	}
 
-	// Verify checksum
 	h := sha256.Sum256(dbData)
 	if hex.EncodeToString(h[:]) != manifest.DBChecksum {
 		return errors.New("checksum mismatch - backup corrupted")
 	}
 
-	// Close current DB
-	db.Close()
+	if err := db.Close(); err != nil {
+		return err
+	}
 
-	// Atomic replace
-	tmpPath := db.DBPath() + ".tmp"
-	os.WriteFile(tmpPath, dbData, 0600)
-	os.Rename(tmpPath, db.DBPath())
+	tmpPath := db.DBPath() + ".restore.tmp"
+	if err := os.WriteFile(tmpPath, dbData, 0600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, db.DBPath()); err != nil {
+		os.Remove(tmpPath)
+		return err
+	}
 
 	fmt.Println("Backup restored successfully")
 	return nil

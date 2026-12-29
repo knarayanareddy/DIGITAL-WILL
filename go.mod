@@ -13,3 +13,10 @@ require (
 	golang.org/x/term v0.20.0
 	golang.org/x/time v0.5.0
 )
+
+require (
+	github.com/awnumar/memcall v0.2.0 // indirect
+	github.com/inconshreveable/mousetrap v1.1.0 // indirect
+	github.com/spf13/pflag v1.0.5 // indirect
+	golang.org/x/sys v0.20.0 // indirect
+)

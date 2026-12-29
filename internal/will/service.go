@@ -3,8 +3,6 @@ package will
 import (
 	"database/sql"
 	"errors"
-	"fmt"
-	"log/slog"
 	"time"
 
 	"github.com/awnumar/memguard"
@@ -20,17 +18,17 @@ var (
 )
 
 type Will struct {
-	ID                     string
-	Name                   string
-	Status                 string
-	CheckInIntervalSec     int
-	LastCheckIn            *int64
-	NextCheckInDeadline    *int64
-	MaxRetries             int
-	CreatedAt              int64
-	UpdatedAt              int64
-	EncryptedPayload       []byte
-	CryptoMetaID           string
+	ID                  string
+	Name                string
+	Status              string
+	CheckInIntervalSec  int
+	LastCheckIn         *int64
+	NextCheckInDeadline *int64
+	MaxRetries          int
+	CreatedAt           int64
+	UpdatedAt           int64
+	EncryptedPayload    []byte
+	CryptoMetaID        string
 }
 
 type Payload struct {
@@ -74,15 +72,15 @@ func (s *Service) Create(name string, intervalSec int, content string, cryptoMet
 	}
 
 	w := &Will{
-		ID:                  id,
-		Name:                name,
-		Status:              "DRAFT",
-		CheckInIntervalSec:  intervalSec,
-		MaxRetries:          3,
-		CreatedAt:           now,
-		UpdatedAt:           now,
-		EncryptedPayload:    encPayload,
-		CryptoMetaID:        cryptoMetaID,
+		ID:                 id,
+		Name:               name,
+		Status:             "DRAFT",
+		CheckInIntervalSec: intervalSec,
+		MaxRetries:         3,
+		CreatedAt:          now,
+		UpdatedAt:          now,
+		EncryptedPayload:   encPayload,
+		CryptoMetaID:       cryptoMetaID,
 	}
 
 	_, err = s.db.Exec(`
@@ -101,7 +99,7 @@ func (s *Service) Get(id string) (*Will, error) {
 	w := &Will{}
 	err := s.db.QueryRow(`
 		SELECT id, name, status, check_in_interval_sec, last_check_in, next_check_in_deadline,
-		       max_retries, created_at, updated_at, encrypted_payload, crypto_meta_id
+		       COALESCE(max_retries, 3) AS max_retries, created_at, updated_at, encrypted_payload, crypto_meta_id
 		FROM wills WHERE id = ?
 	`, id).Scan(&w.ID, &w.Name, &w.Status, &w.CheckInIntervalSec, &w.LastCheckIn, &w.NextCheckInDeadline,
 		&w.MaxRetries, &w.CreatedAt, &w.UpdatedAt, &w.EncryptedPayload, &w.CryptoMetaID)
@@ -114,7 +112,7 @@ func (s *Service) Get(id string) (*Will, error) {
 func (s *Service) List() ([]*Will, error) {
 	rows, err := s.db.Query(`
 		SELECT id, name, status, check_in_interval_sec, last_check_in, next_check_in_deadline,
-		       max_retries, created_at, updated_at, encrypted_payload, crypto_meta_id
+		       COALESCE(max_retries, 3) AS max_retries, created_at, updated_at, encrypted_payload, crypto_meta_id
 		FROM wills ORDER BY created_at DESC
 	`)
 	if err != nil {
@@ -182,7 +180,7 @@ func (s *Service) GetOverdue() ([]*Will, error) {
 	now := time.Now().Unix()
 	rows, err := s.db.Query(`
 		SELECT id, name, status, check_in_interval_sec, last_check_in, next_check_in_deadline,
-		       max_retries, created_at, updated_at, encrypted_payload, crypto_meta_id
+		       COALESCE(max_retries, 3) AS max_retries, created_at, updated_at, encrypted_payload, crypto_meta_id
 		FROM wills 
 		WHERE status = 'ACTIVE' AND next_check_in_deadline <= ?
 	`, now)
@@ -235,6 +233,7 @@ func (s *Service) DecryptPayload(w *Will, dek *memguard.Enclave) (*Payload, erro
 	if err != nil {
 		return nil, err
 	}
+	defer memguard.WipeBytes(plain)
 	return &Payload{Content: string(plain)}, nil
 }
 
@@ -245,5 +244,13 @@ func (s *Service) UpdateStatus(id, status string) error {
 }
 
 func (s *Service) Archive(id string) error {
-	return s.UpdateStatus(id, "ARCHIVED")
+	now := time.Now().Unix()
+	res, err := s.db.Exec(`UPDATE wills SET status = 'ARCHIVED', updated_at = ? WHERE id = ?`, now, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
 }

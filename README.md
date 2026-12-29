@@ -14,9 +14,9 @@ It is designed for high-security, self-hosted deployments with zero trust in the
 - **Dead Man's Switch**: Automatic triggering on missed check-ins
 - **Tamper-Evident Audit Log**: Cryptographic hash chain for all events
 - **Multi-Channel Actions**: SMTP, Webhook, Script (Signal planned)
-- **Secure CLI & API**: Loopback-only API + token authentication with rate limiting
-- **Scheduler Resilience**: Worker pool, retry logic with exponential backoff, stale execution recovery
-- **Atomic Backups**: `VACUUM INTO` + optional encrypted backups with manifest
+- **Secure CLI & API**: Loopback-only bind validation + API middleware, hashed bearer tokens, rate limiting, and bounded JSON bodies
+- **Scheduler Resilience**: Separate trigger/action worker pools, retry logic with backoff, stale execution recovery
+- **Atomic Backups**: parameterized `VACUUM INTO` + optional encrypted backups with manifest and checksum verification
 - **Health Monitoring**: Built-in `/health` endpoint with scheduler/crypto/DB status
 
 ---
@@ -88,7 +88,7 @@ port = 8472
 ./dist/digitalwilld
 ```
 
-The daemon listens on `http://127.0.0.1:8472` (loopback only).
+The daemon listens on `http://127.0.0.1:8472` (loopback only). `server.bind_addr` must be loopback (`127.0.0.1` or `::1`); non-loopback bind addresses are rejected at startup.
 
 ### 4. Create Your First Will (via CLI)
 
@@ -102,7 +102,7 @@ Follow the interactive prompts:
 - Will content (multiline, end with `---`)
 - Passphrase (used to derive KEK)
 
-### 5. Unlock the Daemon (required before creating wills via API)
+### 5. Unlock the Daemon (required before creating wills or actions via API)
 
 ```bash
 curl -X POST http://127.0.0.1:8472/api/v1/unlock \
@@ -114,6 +114,12 @@ curl -X POST http://127.0.0.1:8472/api/v1/unlock \
 
 ```bash
 curl http://127.0.0.1:8472/api/v1/health
+```
+
+### 7. Run Checks
+
+```bash
+make check   # go vet, go test, and build both binaries
 ```
 
 ---
@@ -155,7 +161,7 @@ Every event is recorded with a SHA-256 hash chain:
 checksum = SHA256(prev_checksum || id || event_type || actor || will_id || timestamp || metadata)
 ```
 
-`VerifyChain()` can detect any tampering.
+`VerifyChain()` can detect any tampering. Audit writes are serialized in a transaction so concurrent events cannot fork the chain.
 
 ---
 

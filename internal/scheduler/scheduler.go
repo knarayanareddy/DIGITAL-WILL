@@ -15,18 +15,20 @@ import (
 )
 
 type Scheduler struct {
-	db        *sql.DB
-	willSvc   *will.Service
-	actionSvc *action.Service
-	crypto    *crypto.Engine
-	audit     *audit.Service
-	notifier  *notification.Service
-	interval  time.Duration
-	workers   int
-	workerSem chan struct{}
-	lastTick  time.Time
-	mu        sync.RWMutex
-	stopCh    chan struct{}
+	db         *sql.DB
+	willSvc    *will.Service
+	actionSvc  *action.Service
+	crypto     *crypto.Engine
+	audit      *audit.Service
+	notifier   *notification.Service
+	interval   time.Duration
+	workers    int
+	workerSem  chan struct{}
+	triggerSem chan struct{}
+	lastTick   time.Time
+	mu         sync.RWMutex
+	stopCh     chan struct{}
+	stopOnce   sync.Once
 }
 
 func New(db *sql.DB, willSvc *will.Service, actionSvc *action.Service, crypto *crypto.Engine,
@@ -40,16 +42,17 @@ func New(db *sql.DB, willSvc *will.Service, actionSvc *action.Service, crypto *c
 	}
 
 	return &Scheduler{
-		db:        db,
-		willSvc:   willSvc,
-		actionSvc: actionSvc,
-		crypto:    crypto,
-		audit:     audit,
-		notifier:  notifier,
-		interval:  time.Duration(intervalSec) * time.Second,
-		workers:   workers,
-		workerSem: make(chan struct{}, workers),
-		stopCh:    make(chan struct{}),
+		db:         db,
+		willSvc:    willSvc,
+		actionSvc:  actionSvc,
+		crypto:     crypto,
+		audit:      audit,
+		notifier:   notifier,
+		interval:   time.Duration(intervalSec) * time.Second,
+		workers:    workers,
+		workerSem:  make(chan struct{}, workers),
+		triggerSem: make(chan struct{}, workers),
+		stopCh:     make(chan struct{}),
 	}
 }
 
@@ -73,7 +76,7 @@ func (s *Scheduler) Start(ctx context.Context) {
 }
 
 func (s *Scheduler) Stop() {
-	close(s.stopCh)
+	s.stopOnce.Do(func() { close(s.stopCh) })
 }
 
 func (s *Scheduler) tick() {
@@ -109,13 +112,13 @@ func (s *Scheduler) tick() {
 		s.audit.Log(audit.EventTriggerInitiated, "scheduler", &w.ID, nil)
 
 		select {
-		case s.workerSem <- struct{}{}:
+		case s.triggerSem <- struct{}{}:
 			go func(will *will.Will) {
-				defer func() { <-s.workerSem }()
+				defer func() { <-s.triggerSem }()
 				s.processWill(will)
 			}(w)
 		default:
-			// pool full, skip for now
+			// trigger pool full, skip for now
 		}
 	}
 }
@@ -137,19 +140,20 @@ func (s *Scheduler) processWill(w *will.Will) {
 		}
 		s.audit.Log(audit.EventActionQueued, "scheduler", &w.ID, map[string]interface{}{"action_id": a.ID, "exec_id": exec.ID})
 
-		// Dispatch to worker
-		select {
-		case s.workerSem <- struct{}{}:
-			go func(execID string) {
-				defer func() { <-s.workerSem }()
-				s.retryAction(execID)
-			}(exec.ID)
-		default:
-		}
+		// Wait for a free action worker; triggering must not skip actions
+		// when the trigger itself already occupies the same semaphore.
+		s.workerSem <- struct{}{}
+		go func(execID string) {
+			defer func() { <-s.workerSem }()
+			s.retryAction(execID)
+		}(exec.ID)
 	}
 
 	// Mark will as TRIGGERED
-	s.willSvc.UpdateStatus(w.ID, "TRIGGERED")
+	if err := s.willSvc.UpdateStatus(w.ID, "TRIGGERED"); err != nil {
+		slog.Error("failed to mark will triggered", "will", w.ID, "error", err)
+		return
+	}
 	s.audit.Log(audit.EventTriggered, "scheduler", &w.ID, nil)
 }
 
@@ -198,7 +202,12 @@ func (s *Scheduler) retryAction(execID string) {
 
 	// 3. Load crypto meta (full row required)
 	var metaID string
-	s.db.QueryRow("SELECT id FROM crypto_meta LIMIT 1").Scan(&metaID)
+	err = s.db.QueryRow("SELECT id FROM crypto_meta LIMIT 1").Scan(&metaID)
+	if err != nil {
+		slog.Error("failed to load crypto meta id", "error", err)
+		_ = s.actionSvc.FailExecution(execID, "crypto metadata unavailable", exec.Attempt, w.MaxRetries)
+		return
+	}
 
 	var cmeta crypto.CryptoMeta
 	err = s.db.QueryRow(`
@@ -208,20 +217,22 @@ func (s *Scheduler) retryAction(execID string) {
 		&cmeta.PBKDF2Salt, &cmeta.PBKDF2Iters, &cmeta.CreatedAt)
 	if err != nil {
 		slog.Error("failed to load crypto meta", "error", err)
+		_ = s.actionSvc.FailExecution(execID, "crypto metadata unavailable", exec.Attempt, w.MaxRetries)
 		return
 	}
 
 	// 4. Decrypt DEK
 	if !s.crypto.IsInitialized() {
 		slog.Error("crypto not initialized for retry")
+		_ = s.actionSvc.FailExecution(execID, "crypto not initialized", exec.Attempt, w.MaxRetries)
 		return
 	}
 	dek, err := s.crypto.DecryptDEK(&cmeta)
 	if err != nil {
 		slog.Error("DEK decryption failed in scheduler", "error", err)
+		_ = s.actionSvc.FailExecution(execID, "dek decryption failed", exec.Attempt, w.MaxRetries)
 		return
 	}
-	defer dek.Destroy()
 
 	// 5. Decrypt payload
 	payload, err := s.willSvc.DecryptPayload(w, dek)
@@ -231,7 +242,11 @@ func (s *Scheduler) retryAction(execID string) {
 	}
 
 	// 6. Load action
-	actions, _ := s.actionSvc.ListByWill(w.ID)
+	actions, err := s.actionSvc.ListByWill(w.ID)
+	if err != nil {
+		_ = s.actionSvc.FailExecution(execID, "failed to load actions", exec.Attempt, w.MaxRetries)
+		return
+	}
 	var targetAction *action.Action
 	for _, a := range actions {
 		if a.ID == exec.ActionID {
@@ -240,6 +255,7 @@ func (s *Scheduler) retryAction(execID string) {
 		}
 	}
 	if targetAction == nil {
+		s.actionSvc.FailExecution(execID, "action not found", exec.Attempt, w.MaxRetries)
 		return
 	}
 
@@ -269,7 +285,7 @@ func (s *Scheduler) retryAction(execID string) {
 	err = s.notifier.Execute(targetAction.Type, cfg, payload, w)
 	if err != nil {
 		newAttempt := exec.Attempt + 1
-		s.actionSvc.FailExecution(execID, err.Error(), newAttempt, w.MaxRetries)
+		_ = s.actionSvc.FailExecution(execID, err.Error(), newAttempt, w.MaxRetries)
 		s.audit.Log(audit.EventActionFailed, "scheduler", &w.ID, map[string]interface{}{"exec_id": execID, "error": err.Error()})
 		return
 	}
@@ -292,4 +308,8 @@ func (s *Scheduler) Status() string {
 		return "stalled"
 	}
 	return "running"
+}
+
+func calculateRetryDelay(attempt int) int64 {
+	return action.CalculateRetryDelay(attempt)
 }

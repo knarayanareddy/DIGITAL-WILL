@@ -60,9 +60,21 @@ func (s *Service) Log(eventType, actor string, willID *string, metadata map[stri
 	ts := time.Now().Unix()
 	id := uuid.New().String()
 
-	// Get previous checksum
+	metaJSON, err := json.Marshal(metadata)
+	if err != nil {
+		return fmt.Errorf("failed to marshal audit metadata: %w", err)
+	}
+
+	// Serialize chain reads and inserts in one transaction so concurrent
+	// events cannot fork the hash chain.
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("failed to begin audit transaction: %w", err)
+	}
+	defer tx.Rollback()
+
 	var prevChecksum sql.NullString
-	err := s.db.QueryRow("SELECT checksum FROM audit_log ORDER BY seq DESC LIMIT 1").Scan(&prevChecksum)
+	err = tx.QueryRow("SELECT checksum FROM audit_log ORDER BY seq DESC LIMIT 1").Scan(&prevChecksum)
 	if err != nil && err != sql.ErrNoRows {
 		return fmt.Errorf("failed to get prev checksum: %w", err)
 	}
@@ -72,24 +84,24 @@ func (s *Service) Log(eventType, actor string, willID *string, metadata map[stri
 		prev = prevChecksum.String
 	}
 
-	// Build chain input - include ALL fields for tamper-evidence
 	willIDStr := ""
 	if willID != nil {
 		willIDStr = *willID
 	}
-	metaJSON, _ := json.Marshal(metadata)
-	chainInput := prev + id + eventType + actor + willIDStr + fmt.Sprintf("%d", ts) + string(metaJSON)
+	metaStr := string(metaJSON)
+	chainInput := prev + id + eventType + actor + willIDStr + fmt.Sprintf("%d", ts) + metaStr
 	sum := sha256.Sum256([]byte(chainInput))
 	checksum := hex.EncodeToString(sum[:])
 
-	metaStr := string(metaJSON)
-
-	_, err = s.db.Exec(`
+	_, err = tx.Exec(`
 		INSERT INTO audit_log (id, timestamp, event_type, will_id, actor, metadata, checksum)
 		VALUES (?, ?, ?, ?, ?, ?, ?)
 	`, id, ts, eventType, willID, actor, metaStr, checksum)
 	if err != nil {
 		return fmt.Errorf("failed to insert audit log: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to commit audit log: %w", err)
 	}
 
 	slog.Info("audit event", "type", eventType, "actor", actor, "will_id", willID)
