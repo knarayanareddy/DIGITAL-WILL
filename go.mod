@@ -3,7 +3,7 @@ module github.com/knarayanareddy/DIGITAL-WILL
 go 1.22
 
 require (
-	github.com/BurntSushi/toml v0.4.1
+	github.com/BurntSushi/toml v1.6.0
 	github.com/awnumar/memguard v0.22.4
 	github.com/google/uuid v1.6.0
 	github.com/gorilla/mux v1.8.1
